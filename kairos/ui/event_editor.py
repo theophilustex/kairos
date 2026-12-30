@@ -22,13 +22,14 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, GObject, Gtk  # noqa: E402
 
+from kairos import formatting, ical
 from kairos.config import settings
 from kairos.ical import REPEAT_PRESETS
 from kairos.models import (
     Alarm, Calendar, Event, describe_offset, local_timezone, to_local,
 )
 from kairos.security import find_url
-from kairos.ui.widgets import DateTimeRow, colour_swatch, describe
+from kairos.ui.widgets import DateButton, DateTimeRow, colour_swatch, describe
 
 
 class EventEditor(Adw.Dialog):
@@ -197,30 +198,180 @@ class EventEditor(Adw.Dialog):
         self._end_row = DateTimeRow("Ends", display_end)
         group.add(self._end_row)
 
-        self._repeat_row = Adw.ComboRow(title="Repeats")
-        labels = Gtk.StringList()
-        for _rule, label in REPEAT_PRESETS:
-            labels.append(label)
-        self._custom_rrule = ""
-        if event is not None and event.rrule:
-            known = [rule for rule, _ in REPEAT_PRESETS]
-            if event.rrule.upper() not in [k.upper() for k in known]:
-                self._custom_rrule = event.rrule
-                from kairos.ical import describe_rrule
-                labels.append(f"{describe_rrule(event.rrule)} (from the server)")
-        self._repeat_row.set_model(labels)
-        if event is not None and event.rrule:
-            self._repeat_row.set_selected(self._repeat_index(event.rrule))
-        group.add(self._repeat_row)
+        self._repeat_rows(group, event, start)
 
         self._on_all_day_toggled()
         return group
 
-    def _repeat_index(self, rrule: str) -> int:
-        for index, (rule, _label) in enumerate(REPEAT_PRESETS):
-            if rule.upper() == rrule.upper():
-                return index
-        return len(REPEAT_PRESETS)  # the appended "from the server" entry
+    # -- repeating ---------------------------------------------------------
+    #
+    # "Repeats" picks how often: a preset, "Custom…" (every n days, weeks,
+    # months or years, and for weeks which days), or a rule from a server
+    # that neither can express, which is kept exactly as it came. "Ends" is
+    # separate and applies to any of them.
+
+    #: What "Ends" offers, in order.
+    ENDS_NEVER, ENDS_ON_DATE, ENDS_AFTER = range(3)
+
+    def _repeat_rows(self, group: Adw.PreferencesGroup, event: Event | None,
+                     start: datetime) -> None:
+        rule = event.rrule if event is not None else ""
+        base = ical.without_end(rule)
+
+        self._repeat_choices: list = [preset for preset, _ in REPEAT_PRESETS]
+        labels = [label for _, label in REPEAT_PRESETS]
+        self._repeat_choices.append(self.CUSTOM)
+        labels.append("Custom…")
+
+        custom = ical.read_custom_rule(base) if base else None
+        selected = 0
+        if base:
+            if base in self._repeat_choices:
+                selected = self._repeat_choices.index(base)
+            elif custom is not None:
+                selected = self._repeat_choices.index(self.CUSTOM)
+            else:
+                self._repeat_choices.append(base)
+                labels.append(f"{ical.describe_rrule(base)} (from the server)")
+                selected = len(self._repeat_choices) - 1
+
+        self._repeat_row = Adw.ComboRow(title="Repeats")
+        self._repeat_row.set_model(Gtk.StringList.new(labels))
+        self._repeat_row.set_selected(selected)
+        self._repeat_row.connect("notify::selected", self._on_repeat_changed)
+        group.add(self._repeat_row)
+
+        frequency, interval, weekdays = custom or (
+            "WEEKLY", 1, (ical.WEEKDAY_CODES[start.weekday()],))
+
+        # Every [n] [units]
+        self._interval_spin = Gtk.SpinButton.new_with_range(1, 99, 1)
+        self._interval_spin.set_value(interval)
+        self._interval_spin.set_valign(Gtk.Align.CENTER)
+        describe(self._interval_spin, "How many", tooltip=False)
+        self._unit_dropdown = Gtk.DropDown.new_from_strings(
+            [f"{noun}s" for _unit, noun in ical.REPEAT_UNITS])
+        self._unit_dropdown.set_selected(
+            [unit for unit, _ in ical.REPEAT_UNITS].index(frequency))
+        self._unit_dropdown.set_valign(Gtk.Align.CENTER)
+        describe(self._unit_dropdown, "Days, weeks, months or years",
+                 tooltip=False)
+        self._unit_dropdown.connect("notify::selected", self._on_repeat_changed)
+        self._interval_row = Adw.ActionRow(title="Every")
+        self._interval_row.add_suffix(self._interval_spin)
+        self._interval_row.add_suffix(self._unit_dropdown)
+        group.add(self._interval_row)
+
+        # [Mon][Tue]... across the whole row: beside a title the seven of
+        # them do not fit, and they say what they are without one.
+        self._weekday_buttons: dict[str, Gtk.ToggleButton] = {}
+        days = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, homogeneous=True)
+        days.add_css_class("linked")
+        days.set_margin_top(8)
+        days.set_margin_bottom(8)
+        days.set_margin_start(12)
+        days.set_margin_end(12)
+        for index in formatting.weekday_order():
+            code = ical.WEEKDAY_CODES[index]
+            button = Gtk.ToggleButton(label=formatting.DAY_ABBREVIATIONS[index])
+            button.set_active(code in weekdays)
+            describe(button, f"Repeat on {formatting.DAY_NAMES[index]}")
+            self._weekday_buttons[code] = button
+            days.append(button)
+        self._weekday_row = Adw.PreferencesRow(activatable=False, focusable=False)
+        self._weekday_row.set_title("Repeat on")
+        self._weekday_row.set_child(days)
+        group.add(self._weekday_row)
+
+        # Ends: never / on a date / after n times
+        until, count = ical.rule_end(rule, event.start if event is not None else None)
+        if count is not None:
+            ends = self.ENDS_AFTER
+        elif until is not None:
+            ends = self.ENDS_ON_DATE
+        else:
+            ends = self.ENDS_NEVER
+
+        self._ends_row = Adw.ComboRow(title="Repeat ends")
+        self._ends_row.set_model(Gtk.StringList.new(
+            ["Never", "On a date", "After a number of times"]))
+        self._ends_row.set_selected(ends)
+        self._ends_row.connect("notify::selected", self._on_repeat_changed)
+        group.add(self._ends_row)
+
+        self._until_button = DateButton(until or start.date() + timedelta(days=30))
+        self._until_button.set_valign(Gtk.Align.CENTER)
+        self._until_row = Adw.ActionRow(title="Last date")
+        self._until_row.add_suffix(self._until_button)
+        group.add(self._until_row)
+
+        self._count_spin = Gtk.SpinButton.new_with_range(1, 999, 1)
+        self._count_spin.set_value(count or 10)
+        self._count_spin.set_valign(Gtk.Align.CENTER)
+        describe(self._count_spin, "Number of times", tooltip=False)
+        self._count_row = Adw.ActionRow(title="Times")
+        self._count_row.add_suffix(self._count_spin)
+        group.add(self._count_row)
+
+        # How the rule ended when the editor opened, kept verbatim. Rewriting
+        # an untouched end from the day it shows would not be harmless: the
+        # first half of a split series ends a second before the split, and
+        # "until the end of that day" would bring the split occurrence back
+        # as a duplicate of the new series' first one.
+        self._original_all_day = bool(event and event.all_day)
+        self._original_end_parts = [(name, value)
+                                    for name, value in ical.rule_parts(rule)
+                                    if name in ("COUNT", "UNTIL")]
+        self._original_end_state = self._end_state()
+
+        self._on_repeat_changed()
+
+    def _end_state(self) -> tuple:
+        return (self._ends_row.get_selected(), self._until_button.value,
+                int(self._count_spin.get_value()))
+
+    def _on_repeat_changed(self, *_args) -> None:
+        """Show only the rows that mean something for the current choice."""
+        choice = self._repeat_choices[self._repeat_row.get_selected()]
+        repeats = choice != ""
+        custom = choice is self.CUSTOM
+        weekly = ical.REPEAT_UNITS[self._unit_dropdown.get_selected()][0] == "WEEKLY"
+        ends = self._ends_row.get_selected()
+
+        self._interval_row.set_visible(custom)
+        self._weekday_row.set_visible(custom and weekly)
+        self._ends_row.set_visible(repeats)
+        self._until_row.set_visible(repeats and ends == self.ENDS_ON_DATE)
+        self._count_row.set_visible(repeats and ends == self.ENDS_AFTER)
+
+    def repeat_rule(self, start: datetime, all_day: bool) -> str:
+        """The RRULE the repeat rows describe, for an event at ``start``."""
+        choice = self._repeat_choices[self._repeat_row.get_selected()]
+        if choice is self.CUSTOM:
+            frequency = ical.REPEAT_UNITS[self._unit_dropdown.get_selected()][0]
+            weekdays = [code for code, button in self._weekday_buttons.items()
+                        if button.get_active()]
+            base = ical.custom_rule(frequency, int(self._interval_spin.get_value()),
+                                    weekdays)
+        else:
+            base = choice
+        if not base:
+            return ""
+
+        if (self._end_state() == self._original_end_state
+                and all_day == self._original_all_day):
+            return ";".join([base] + [f"{name}={value}" for name, value
+                                      in self._original_end_parts])
+
+        ends = self._ends_row.get_selected()
+        if ends == self.ENDS_AFTER:
+            return ical.with_end(base, count=int(self._count_spin.get_value()))
+        if ends == self.ENDS_ON_DATE:
+            # A last date before the first occurrence would leave a series
+            # with nothing in it, and the event would simply vanish.
+            until = max(self._until_button.value, start.date())
+            return ical.with_end(base, until=until, all_day=all_day)
+        return base
 
     def _on_all_day_toggled(self, *_args) -> None:
         timed = not self._all_day_row.get_active()
@@ -446,11 +597,7 @@ class EventEditor(Adw.Dialog):
         elif end < start:
             end = start
 
-        index = self._repeat_row.get_selected()
-        if index < len(REPEAT_PRESETS):
-            rrule = REPEAT_PRESETS[index][0]
-        else:
-            rrule = self._custom_rrule
+        rrule = self.repeat_rule(start, all_day)
 
         title = self._title_row.get_text().strip() or "(No title)"
 

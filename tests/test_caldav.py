@@ -1038,3 +1038,145 @@ class OnlyWhatChanged(CalDAVServerTestCase):
             self.assertEqual(summaries, ["Dentist", "Standup"])
         finally:
             manager.storage.close()
+
+
+class _WithAManager:
+    def manager(self):
+        import tempfile as tf
+        from kairos.accounts import AccountStore
+        from kairos.security import credentials
+        from kairos.storage import Storage
+        from kairos.sync import SyncManager
+
+        credentials.set_password(self.account.id, "secret123")
+        accounts = AccountStore(path=os.path.join(tf.mkdtemp(), "accounts.json"))
+        accounts.add(self.account)
+        manager = SyncManager(store=Storage(os.path.join(tf.mkdtemp(), "cache.db")),
+                              accounts=accounts)
+        manager.storage.save_calendar(self.calendar)
+        self.addCleanup(manager.storage.close)
+        return manager
+
+    def on_server(self, first, last):
+        from kairos import recurrence
+        events = self.backend.fetch_events(self.calendar, first, last)
+        return recurrence.expand(events, first, last)
+
+
+class RepeatingOnTheServer(_WithAManager, CalDAVServerTestCase):
+    """Custom repeats, end dates, and dragging a long-running series."""
+
+    def test_an_end_date_is_accepted_and_honoured(self):
+        from kairos import ical
+        start = (self.now + timedelta(days=1)).replace(hour=9)
+        last_day = (start + timedelta(days=13)).date()
+        event = Event.new(self.calendar.id, start, start + timedelta(minutes=30), "Daily")
+        event.rrule = ical.with_end("FREQ=DAILY", until=last_day)
+        self.backend.save_event(self.calendar, event)
+
+        found = self.on_server(self.now, self.now + timedelta(days=60))
+        self.assertEqual(len(found), 14)
+        self.assertEqual(found[-1].start.date(), last_day)
+
+    def test_an_all_day_end_date_is_accepted_and_honoured(self):
+        from kairos import ical
+        start = start_of_day(date.today() + timedelta(days=1))
+        last_day = start.date() + timedelta(days=21)
+        event = Event.new(self.calendar.id, start, start + timedelta(days=1),
+                          "Bins", all_day=True)
+        event.rrule = ical.with_end("FREQ=WEEKLY", until=last_day, all_day=True)
+        self.backend.save_event(self.calendar, event)
+
+        found = self.on_server(self.now - timedelta(days=1), self.now + timedelta(days=60))
+        self.assertEqual(len(found), 4)
+
+    def test_a_custom_weekly_rule_round_trips(self):
+        from kairos import ical
+        start = start_of_day(date.today() + timedelta(days=1)).replace(hour=9)
+        rule = ical.with_end(ical.custom_rule("WEEKLY", 2, ["MO", "WE", "FR"]),
+                             count=9)
+        event = Event.new(self.calendar.id, start, start + timedelta(hours=1), "Gym")
+        event.rrule = rule
+        self.backend.save_event(self.calendar, event)
+
+        stored = self.backend.fetch_events(self.calendar, self.now,
+                                           self.now + timedelta(days=90))
+        self.assertEqual(ical.read_custom_rule(stored[0].rrule),
+                         ("WEEKLY", 2, ("MO", "WE", "FR")))
+        self.assertEqual(len(self.on_server(self.now, self.now + timedelta(days=90))), 9)
+
+    def test_dragging_a_long_running_series_with_this_and_following(self):
+        """The reported bug, pushed to a real server and read back from it."""
+        from kairos import recurrence
+        from kairos.ui.week_view import dragged_times
+        from dataclasses import replace as dataclass_replace
+
+        manager = self.manager()
+        start = (self.now - timedelta(days=120)).replace(hour=9)
+        event = Event.new(self.calendar.id, start, start + timedelta(minutes=30), "Standup")
+        event.rrule = "FREQ=WEEKLY"
+        self.backend.save_event(self.calendar, event)
+        manager._full_sync()
+
+        window = (self.now, self.now + timedelta(days=7))
+        cached = manager.all_events_between(*window)
+        occurrence = recurrence.expand(cached, *window)[0]
+        new_start, new_end = dragged_times(occurrence, minutes=60, days=0,
+                                           resizing=False)
+        manager.save_occurrence(
+            occurrence,
+            dataclass_replace(occurrence.event, start=new_start, end=new_end, raw_ics=""),
+            scope=manager.THIS_AND_FOLLOWING)
+        manager._push_pending()
+        self.assertEqual(manager.storage.pending_changes(), [])
+
+        this_week = self.on_server(*window)
+        self.assertEqual([o.start for o in this_week], [new_start],
+                         "the series is not on the server where it was dragged")
+        later = self.on_server(self.now + timedelta(days=28), self.now + timedelta(days=35))
+        self.assertEqual([o.start.hour for o in later], [10])
+        earlier = self.on_server(self.now - timedelta(days=35), self.now - timedelta(days=28))
+        self.assertEqual([o.start.hour for o in earlier], [9])
+
+
+class SplitsKeepHistoryOnTheServer(_WithAManager, CalDAVServerTestCase):
+    def test_a_split_with_deleted_and_changed_occurrences_round_trips(self):
+        from dataclasses import replace as dataclass_replace
+        from kairos import recurrence
+
+        manager = self.manager()
+        start = (self.now - timedelta(days=21)).replace(hour=21)       # an evening
+        event = Event.new(self.calendar.id, start, start + timedelta(hours=1), "Evening")
+        event.rrule = "FREQ=WEEKLY"
+        self.backend.save_event(self.calendar, event)
+        manager._full_sync()
+
+        window = (self.now - timedelta(days=28), self.now + timedelta(days=70))
+
+        def expanded():
+            return recurrence.expand(manager.all_events_between(*window), *window)
+
+        found = expanded()
+        manager.delete_occurrence(found[5], scope=manager.THIS_EVENT)
+        found = expanded()
+        manager.save_occurrence(found[6], dataclass_replace(
+            found[6].event, start=found[6].start + timedelta(minutes=45),
+            end=found[6].end + timedelta(minutes=45), raw_ics=""),
+            scope=manager.THIS_EVENT)
+        manager._push_pending()
+        manager._full_sync()
+        before = [(o.start, o.summary) for o in expanded()]
+
+        target = expanded()[3]
+        manager.save_occurrence(target, dataclass_replace(
+            target.event, start=target.start + timedelta(minutes=30),
+            end=target.end + timedelta(minutes=30), raw_ics=""),
+            scope=manager.THIS_AND_FOLLOWING)
+        manager._push_pending()
+        self.assertEqual(manager.storage.pending_changes(), [])
+
+        on_server = self.on_server(*window)
+        self.assertEqual(len(on_server), len(before))
+        shifted = [start + (timedelta(minutes=30) if index >= 3 and index != 6 else timedelta(0))
+                   for index, (start, _summary) in enumerate(before)]
+        self.assertEqual(sorted(o.start for o in on_server), sorted(shifted))

@@ -373,9 +373,31 @@ def override_occurrence(text: str, recurrence_id: datetime, event: Event) -> str
     component = build_component(event)
     for name in ("RRULE", "EXDATE", "RDATE"):
         component.pop(name, None)
-    component.add("RECURRENCE-ID", _as_utc(recurrence_id))
+    component.add("RECURRENCE-ID", _slot_like_start(_master_of(calendar), recurrence_id))
     calendar.add_component(component)
     return calendar.to_ical().decode("utf-8")
+
+
+def _slot_like_start(master, moment: datetime):
+    """``moment`` written the way the series writes its own DTSTART.
+
+    RFC 5545 asks for RECURRENCE-ID to match DTSTART's type, and it matters
+    in practice: ``recurring-ical-events`` does not match a UTC
+    RECURRENCE-ID to a zoned series when the UTC date differs from the local
+    one — any evening in the Americas — so "just this one" moved a 9 pm
+    occurrence and left the original behind as well.
+    """
+    try:
+        start = master["DTSTART"].dt
+    except (KeyError, TypeError):
+        return _as_utc(moment)
+    if not isinstance(start, datetime):
+        return moment.astimezone(local_timezone()).date() if isinstance(moment, datetime) else moment
+    if start.tzinfo is None:
+        return moment.astimezone(local_timezone()).replace(tzinfo=None)
+    if start.utcoffset() == timedelta(0) and str(start.tzinfo) in ("UTC", "utc", "Z"):
+        return _as_utc(moment)
+    return moment.astimezone(start.tzinfo)
 
 
 def truncate_series(text: str, before: datetime, *, keep_count: int | None = None) -> str:
@@ -416,6 +438,81 @@ def truncate_series(text: str, before: datetime, *, keep_count: int | None = Non
 
     master.pop("RRULE")
     master.add("RRULE", icalendar.prop.vRecur(values))
+    return calendar.to_ical().decode("utf-8")
+
+
+def rebase_series(original_text: str, event: Event, *,
+                  since: datetime | None = None,
+                  shift: timedelta = timedelta(0)) -> str:
+    """``event`` as a whole document, keeping what the old series knew.
+
+    A series is more than its master: the occurrences the user deleted
+    (EXDATE) and the ones they changed on their own (overrides) live beside
+    it, and an :class:`Event` has nowhere to hold either. Rebuilding the
+    document from the event alone — as moving or splitting a series did —
+    silently brought back every deleted occurrence and undid every one-off
+    change.
+
+    Exclusions and overrides at or after ``since`` (all of them when it is
+    ``None``) are carried into the new document, their slots moved by
+    ``shift`` along with the series. An override that had only changed the
+    text keeps pace with the series; one the user had moved to its own time
+    stays at that time.
+    """
+    from kairos.models import to_local
+
+    calendar = build_calendar(event)
+    master = _master_of(calendar)
+    old = _parse(original_text)
+    old_master = _master_of(old)
+    if master is None or old_master is None:
+        return calendar.to_ical().decode("utf-8")
+
+    def moved(moment: datetime) -> datetime:
+        return _as_utc(to_local(moment) + shift)
+
+    existing = old_master.get("EXDATE")
+    for entry in (existing if isinstance(existing, list) else
+                  [existing] if existing is not None else []):
+        for value in getattr(entry, "dts", []):
+            try:
+                when, _ = _as_datetime(value.dt)
+            except ParseError:
+                continue
+            if since is None or when >= since:
+                master.add("EXDATE", moved(when))
+
+    for component in old.walk("VEVENT"):
+        value = component.get("RECURRENCE-ID")
+        if value is None:
+            continue
+        try:
+            slot, _ = _as_datetime(value.dt)
+        except ParseError:
+            continue
+        if since is not None and slot < since:
+            continue
+        copy = icalendar.Event.from_ical(component.to_ical())
+        copy.pop("UID", None)
+        copy.add("UID", event.uid)
+        copy.pop("RECURRENCE-ID", None)
+        copy.add("RECURRENCE-ID", _slot_like_start(master, moved(slot)))
+        try:
+            start, all_day = _as_datetime(copy["DTSTART"].dt)
+        except (KeyError, ParseError):
+            start, all_day = None, False
+        if start is not None and start == slot and shift and not all_day:
+            end_value = copy.get("DTEND")
+            copy.pop("DTSTART")
+            copy.add("DTSTART", to_local(start) + shift)
+            if end_value is not None:
+                try:
+                    end, _ = _as_datetime(end_value.dt)
+                    copy.pop("DTEND")
+                    copy.add("DTEND", to_local(end) + shift)
+                except ParseError:
+                    pass
+        calendar.add_component(copy)
     return calendar.to_ical().decode("utf-8")
 
 
@@ -492,33 +589,226 @@ REPEAT_PRESETS: tuple[tuple[str, str], ...] = (
 )
 
 
-def describe_rrule(rrule: str) -> str:
-    """A short human description of a repeat rule, for showing in lists."""
+#: The units "Custom…" repeats in, as (FREQ, singular noun).
+REPEAT_UNITS: tuple[tuple[str, str], ...] = (
+    ("DAILY", "day"),
+    ("WEEKLY", "week"),
+    ("MONTHLY", "month"),
+    ("YEARLY", "year"),
+)
+
+#: BYDAY codes, indexed by Python's ``date.weekday()``.
+WEEKDAY_CODES = ("MO", "TU", "WE", "TH", "FR", "SA", "SU")
+
+
+def rule_parts(rrule: str) -> list[tuple[str, str]]:
+    """``"FREQ=WEEKLY;COUNT=3"`` as ``[("FREQ", "WEEKLY"), ("COUNT", "3")]``.
+
+    Names and values are upper-cased and order is kept, so a rule that goes
+    through here and back out again is the same rule.
+    """
+    parts = []
+    for piece in (rrule or "").split(";"):
+        name, equals, value = piece.partition("=")
+        if equals and name.strip():
+            parts.append((name.strip().upper(), value.strip().upper()))
+    return parts
+
+
+def _join_rule(parts: list[tuple[str, str]]) -> str:
+    return ";".join(f"{name}={value}" for name, value in parts)
+
+
+def without_end(rrule: str) -> str:
+    """The rule with any COUNT or UNTIL taken off: how often, not how long."""
+    return _join_rule([(name, value) for name, value in rule_parts(rrule)
+                       if name not in ("COUNT", "UNTIL")])
+
+
+def rule_end(rrule: str, start: datetime | None = None) -> tuple[date | None, int | None]:
+    """When a series stops, as ``(last day, count)``; both ``None`` for never.
+
+    UNTIL is inclusive. A UTC one is read back into the user's own zone, so
+    the "until 31 December" Kairos wrote as ``20260101T045959Z`` is shown as
+    31 December again rather than as the first of January.
+
+    Given the series' ``start``, an UNTIL earlier in the day than the event
+    begins counts as the day before: splitting a 9:00 series ends it at 8:59
+    on the split day, and its last occurrence is the week before, not that
+    day.
+    """
+    until = count = None
+    for name, value in rule_parts(rrule):
+        if name == "COUNT":
+            try:
+                count = int(value)
+            except ValueError:
+                pass
+        elif name == "UNTIL":
+            try:
+                if len(value) == 8:
+                    until = datetime.strptime(value, "%Y%m%d").date()
+                else:
+                    if value.endswith("Z"):
+                        moment = (datetime.strptime(value, "%Y%m%dT%H%M%SZ")
+                                  .replace(tzinfo=timezone.utc)
+                                  .astimezone(local_timezone()))
+                    else:
+                        moment = datetime.strptime(value[:15], "%Y%m%dT%H%M%S")
+                    until = moment.date()
+                    if start is not None:
+                        begins = start.astimezone(local_timezone()).time()
+                        if moment.time() < begins.replace(tzinfo=None):
+                            until -= timedelta(days=1)
+            except ValueError:
+                pass
+    return until, count
+
+
+def with_end(rrule: str, *, until: date | None = None, count: int | None = None,
+             all_day: bool = False) -> str:
+    """``rrule`` ending after ``count`` occurrences, on ``until``, or never.
+
+    A rule may carry COUNT or UNTIL but not both — Radicale rejects one that
+    does — so whichever end the rule had before is replaced, not added to.
+
+    ``until`` is the last *day* the series may fall on. An all-day series
+    starts on a bare date and RFC 5545 requires its UNTIL to be one too; a
+    timed series starts at a zoned time, so its UNTIL has to be UTC, and is
+    the last second of that day on the user's clock.
+    """
+    parts = [(name, value) for name, value in rule_parts(rrule)
+             if name not in ("COUNT", "UNTIL")]
+    if not parts:
+        return ""
+    if count is not None:
+        parts.append(("COUNT", str(max(1, int(count)))))
+    elif until is not None:
+        if all_day:
+            parts.append(("UNTIL", until.strftime("%Y%m%d")))
+        else:
+            last = datetime(until.year, until.month, until.day, 23, 59, 59,
+                            tzinfo=local_timezone())
+            parts.append(("UNTIL", last.astimezone(timezone.utc)
+                          .strftime("%Y%m%dT%H%M%SZ")))
+    return _join_rule(parts)
+
+
+def shift_until(rrule: str, delta: timedelta) -> str:
+    """``rrule`` with its UNTIL moved by ``delta``; unchanged if it has none.
+
+    Moving a series later by a day moves its last occurrence a day later
+    too. Without this, dragging the final weeks of a series that ends on a
+    date past that date produced a series whose every occurrence fell after
+    its own end — valid, and completely empty.
+    """
+    parts = rule_parts(rrule)
+    shifted = []
+    for name, value in parts:
+        if name == "UNTIL" and delta:
+            try:
+                if len(value) == 8:
+                    moved = datetime.strptime(value, "%Y%m%d") + timedelta(days=delta.days)
+                    value = moved.strftime("%Y%m%d")
+                elif value.endswith("Z"):
+                    moved = datetime.strptime(value, "%Y%m%dT%H%M%SZ") + delta
+                    value = moved.strftime("%Y%m%dT%H%M%SZ")
+                else:
+                    moved = datetime.strptime(value[:15], "%Y%m%dT%H%M%S") + delta
+                    value = moved.strftime("%Y%m%dT%H%M%S")
+            except ValueError:
+                pass
+        shifted.append((name, value))
+    return _join_rule(shifted) if parts else rrule
+
+
+def custom_rule(frequency: str, interval: int = 1,
+                weekdays: tuple[str, ...] | list[str] = ()) -> str:
+    """The rule "Custom…" builds: every ``interval`` units, on some weekdays.
+
+    Weekdays only mean something for a weekly rule and are written in
+    calendar order, so picking Friday then Monday gives the same rule as
+    Monday then Friday — and "every week on Mon–Fri" is recognised as the
+    "Every weekday" preset.
+    """
+    parts = [("FREQ", frequency.upper())]
+    if interval > 1:
+        parts.append(("INTERVAL", str(int(interval))))
+    days = [code for code in WEEKDAY_CODES if code in set(weekdays)]
+    if frequency.upper() == "WEEKLY" and days:
+        parts.append(("BYDAY", ",".join(days)))
+    return _join_rule(parts)
+
+
+def read_custom_rule(rrule: str) -> tuple[str, int, tuple[str, ...]] | None:
+    """``(frequency, interval, weekdays)`` if "Custom…" can show this rule.
+
+    ``None`` for anything it cannot represent — "the second Tuesday", "on
+    the 15th" — which the editor then offers as the server's rule, untouched,
+    rather than quietly rewriting into something simpler.
+    """
+    parts = dict(rule_parts(without_end(rrule)))
+    frequency = parts.pop("FREQ", "")
+    if frequency not in [unit for unit, _ in REPEAT_UNITS]:
+        return None
+    parts.pop("WKST", None)
+    try:
+        interval = int(parts.pop("INTERVAL", "1"))
+    except ValueError:
+        return None
+    if interval < 1:
+        return None
+    weekdays: tuple[str, ...] = ()
+    if "BYDAY" in parts:
+        days = parts.pop("BYDAY").split(",")
+        if frequency != "WEEKLY" or not all(day in WEEKDAY_CODES for day in days):
+            return None
+        weekdays = tuple(code for code in WEEKDAY_CODES if code in days)
+    if parts:
+        return None
+    return frequency, interval, weekdays
+
+
+def describe_rrule(rrule: str, start: datetime | None = None) -> str:
+    """A short human description of a repeat rule, for showing in lists.
+
+    ``start`` is the series' first start, which lets an end date be told
+    exactly; see :func:`rule_end`.
+    """
+    from kairos import formatting
+
     if not rrule:
         return "Does not repeat"
+
+    base = without_end(rrule)
+    description = None
     for preset, label in REPEAT_PRESETS:
-        if preset and preset == rrule.upper().rstrip(";"):
-            return label
+        if preset and preset == base:
+            description = label
+            break
 
-    parts = dict(
-        piece.split("=", 1)
-        for piece in rrule.upper().split(";")
-        if "=" in piece
-    )
-    frequency = parts.get("FREQ", "")
-    interval = parts.get("INTERVAL", "1")
-    nouns = {"DAILY": "day", "WEEKLY": "week", "MONTHLY": "month",
-             "YEARLY": "year", "HOURLY": "hour", "MINUTELY": "minute"}
-    noun = nouns.get(frequency)
-    if not noun:
-        return "Custom repeat"
+    if description is None:
+        parts = dict(rule_parts(base))
+        frequency = parts.get("FREQ", "")
+        interval = parts.get("INTERVAL", "1")
+        nouns = dict(REPEAT_UNITS) | {"HOURLY": "hour", "MINUTELY": "minute"}
+        noun = nouns.get(frequency)
+        if not noun:
+            return "Custom repeat"
 
-    if interval == "1":
-        description = f"Every {noun}"
-    else:
-        description = f"Every {interval} {noun}s"
-    if "COUNT" in parts:
-        description += f", {parts['COUNT']} times"
-    elif "UNTIL" in parts:
-        description += f", until {parts['UNTIL'][:8]}"
+        if interval == "1":
+            description = f"Every {noun}"
+        else:
+            description = f"Every {interval} {noun}s"
+        days = parts.get("BYDAY", "").split(",")
+        if frequency == "WEEKLY" and all(day in WEEKDAY_CODES for day in days):
+            names = [formatting.DAY_ABBREVIATIONS[WEEKDAY_CODES.index(code)]
+                     for code in WEEKDAY_CODES if code in days]
+            description += " on " + ", ".join(names)
+
+    until, count = rule_end(rrule, start)
+    if count is not None:
+        description += ", once" if count == 1 else f", {count} times"
+    elif until is not None:
+        description += f", until {formatting.format_date_short(until)}"
     return description

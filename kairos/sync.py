@@ -39,6 +39,17 @@ from kairos.storage import PENDING_DELETE, PENDING_SAVE, Storage
 log = logging.getLogger(__name__)
 
 
+def ical_rules_match(first: str, second: str) -> bool:
+    """Whether two RRULEs say how often in the same way, ignoring how long.
+
+    A split divides a COUNT or keeps an UNTIL, so the end may differ while
+    the rule is, for the purpose of "is this still the same pattern", equal.
+    """
+    from kairos import ical
+    return (sorted(ical.rule_parts(ical.without_end(first)))
+            == sorted(ical.rule_parts(ical.without_end(second))))
+
+
 def _with_count(rule: str, count: int) -> str:
     """An RRULE limited to ``count`` occurrences.
 
@@ -261,12 +272,31 @@ class SyncManager(GObject.Object):
 
     def save_occurrence(self, occurrence: Occurrence, edited: Event, *,
                         scope: str) -> None:
-        """Apply an edit to one occurrence, the rest of the series, or all."""
+        """Apply an edit to one occurrence, the rest of the series, or all.
+
+        ``edited`` carries the times the user gave *that occurrence* — where
+        it was dragged to, or what the editor, opened on it, now says. That is
+        the one reading every caller can supply. It used to be ambiguous: a
+        drag passed the occurrence's times while the split treated them as
+        the master's, so dragging a series that began months ago with "this
+        and following" started the new half months in the future, past its
+        own UNTIL, and the series vanished.
+        """
         original = occurrence.event
         moved_from = original.calendar_id if edited.calendar_id != original.calendar_id else None
 
-        if scope == self.ALL_EVENTS or not self._is_one_of_a_series(occurrence):
+        if not self._is_one_of_a_series(occurrence):
             self.save_event(edited, moved_from=moved_from)
+            return
+        if scope == self.ALL_EVENTS:
+            series = self._as_series_edit(occurrence, edited)
+            if moved_from:
+                if self._lands_where_asked(series, occurrence, edited):
+                    self.save_event(series, moved_from=moved_from)
+                return
+            series = self._with_history(series, occurrence, edited)
+            if self._lands_where_asked(series, occurrence, edited):
+                self._save_series_text(series, series.raw_ics)
             return
 
         if moved_from and scope == self.THIS_EVENT:
@@ -291,9 +321,41 @@ class SyncManager(GObject.Object):
             # Better to change the series than to lose the user's edit.
             log.warning("cannot write an override for %s (%s); "
                         "saving the whole series instead", original.uid, exc)
-            self.save_event(edited)
+            self.save_event(self._as_series_edit(occurrence, edited))
             return
         self._save_series_text(original, text)
+
+    @staticmethod
+    def _as_series_edit(occurrence: Occurrence, edited: Event) -> Event:
+        """An edit made to one occurrence, restated for the whole series.
+
+        Moving Thursday's instance an hour later moves every instance an
+        hour later; it does not make the series *start* on that Thursday,
+        which would silently drop every occurrence before it.
+
+        The shift is taken in local wall-clock terms — both sides are in the
+        user's zone, so moving a 9:00 meeting to 10:00 stays 10:00 on either
+        side of a daylight-saving change.
+        """
+        from kairos.models import to_local
+        shift = to_local(edited.start) - to_local(occurrence.start)
+        start = to_local(occurrence.event.start) + shift
+        return replace(edited, start=start,
+                       end=start + (edited.end - edited.start),
+                       rrule=SyncManager._with_moved_end(occurrence, edited, shift))
+
+    @staticmethod
+    def _with_moved_end(occurrence: Occurrence, edited: Event, shift) -> str:
+        """The edit's rule, its end date carried along by ``shift``.
+
+        Only when the user left the end alone; one they set in the editor
+        means that date.
+        """
+        from kairos import ical
+        if (edited.rrule and ical.rule_end(edited.rrule)
+                == ical.rule_end(occurrence.event.rrule)):
+            return ical.shift_until(edited.rrule, shift)
+        return edited.rrule
 
     def delete_occurrence(self, occurrence: Occurrence, *, scope: str) -> None:
         """Remove one occurrence, the rest of the series, or all of it."""
@@ -407,44 +469,113 @@ class SyncManager(GObject.Object):
 
         original = occurrence.event
         total = recurrence.counted_occurrences(original)
+
+        # Everything is worked out and checked *before* the old series is
+        # touched: truncating it is the destructive half, and a split that
+        # truncates and then writes the far side somewhere nobody can see it
+        # is exactly how a whole series once vanished.
+        from kairos import ical
+        from kairos.models import to_local
+        rule = self._with_moved_end(
+            occurrence, replace(edited, rrule=edited.rrule or original.rrule),
+            to_local(edited.start) - to_local(occurrence.start))
+        if total is not None and ical.rule_end(rule) == ical.rule_end(original.rrule):
+            # Only when the end was left alone: someone who set "after 5
+            # times" in the editor meant five from here, not what was left.
+            before = recurrence.occurrences_before(original, occurrence.recurrence_id)
+            rule = _with_count(rule, max(1, total - before))
+
+        # The new series begins where the user put the occurrence that was
+        # split at — which is exactly what ``edited`` says.
+        far_side = self._with_history(
+            replace(edited, uid=new_uid(), href=None, etag=None, sequence=0,
+                    raw_ics="", rrule=rule),
+            occurrence, edited, since=occurrence.recurrence_id)
+        whole = self._with_history(self._as_series_edit(occurrence, edited),
+                                   occurrence, edited)
+        if occurrence.recurrence_id <= original.start:
+            # Split at the very first occurrence: "this and following" is
+            # the whole series, and there is nothing to truncate.
+            if self._lands_where_asked(whole, occurrence, edited):
+                self._save_series_text(whole, whole.raw_ics)
+            return
+        if not self._lands_where_asked(far_side, occurrence, edited):
+            return
+
         succeeded, kept = self._truncate(occurrence)
         if not succeeded:
             log.warning("could not split %s; changing the whole series",
                         original.uid)
-            self.save_event(edited)
+            self._save_series_text(whole, whole.raw_ics)
             return
         if kept == 0:
             # The whole series moved; save the edit as the series itself.
-            self.save_event(replace(edited, raw_ics=""))
+            self._save_series_text(whole, whole.raw_ics)
             return
+        self._save_series_text(far_side, far_side.raw_ics)
 
-        remaining = None
-        if total is not None and kept is not None:
-            remaining = max(1, total - kept)
+    @staticmethod
+    def _with_history(series: Event, occurrence: Occurrence, edited: Event,
+                      since=None) -> Event:
+        """``series`` with its document built, carrying deleted and changed
+        occurrences across from the original — see
+        :func:`kairos.ical.rebase_series`.
 
-        # The new series begins at the occurrence that was split at, not at
-        # the old series' start — and carries whatever the user moved the
-        # times by in the editor, which is the difference between the edit
-        # and the master it was opened on.
-        shift = edited.start - original.start
-        start = occurrence.start + shift
-        end = start + (edited.end - edited.start)
+        Only while the repeat pattern is the same: after "weekly" becomes
+        "daily", the old slots no longer name anything, and carrying them
+        would invent occurrences rather than keep them.
+        """
+        from kairos import ical
+        from kairos.models import to_local
+        original = occurrence.event
+        text = original.raw_ics or ical.to_ical_text(original)
+        if ical_rules_match(series.rrule, original.rrule):
+            shift = to_local(edited.start) - to_local(occurrence.start)
+            try:
+                return replace(series, raw_ics=ical.rebase_series(
+                    text, series, since=since, shift=shift))
+            except ical.ParseError as exc:
+                log.warning("could not carry the history of %s (%s)",
+                            original.uid, exc)
+        return replace(series, raw_ics=ical.to_ical_text(series))
 
-        rule = edited.rrule or original.rrule
-        if remaining is not None:
-            rule = _with_count(rule, remaining)
+    def _lands_where_asked(self, series: Event, occurrence: Occurrence,
+                           edited: Event) -> bool:
+        """Whether writing ``series`` puts the occurrence where the user asked.
 
-        self.save_event(replace(
-            edited,
-            uid=new_uid(),
-            href=None,
-            etag=None,
-            sequence=0,
-            raw_ics="",
-            start=start,
-            end=end,
-            rrule=rule,
-        ))
+        The last line of defence for a repeating event, where a wrong
+        calculation does not look wrong — it writes a perfectly valid series
+        that happens to start next year, or end before it begins, and the
+        user's meeting silently disappears from every week they look at.
+
+        When the rule itself is unchanged (a drag, or an editor that only
+        moved the time) the series must have an occurrence exactly at the new
+        time. When the user changed the rule, that time may legitimately no
+        longer be an occurrence, so it has only to have occurrences at all.
+        Refuses, tells the user, and redraws when the check fails.
+        """
+        from kairos import recurrence
+        from kairos.models import to_local
+
+        moment = to_local(edited.start)
+        if ical_rules_match(series.rrule, occurrence.event.rrule):
+            found = recurrence.expand([series], moment - timedelta(days=1),
+                                      moment + timedelta(days=1))
+            ok = any(o.start == moment for o in found)
+        else:
+            ok = bool(recurrence.expand([series], moment - timedelta(days=1),
+                                        moment + timedelta(days=800)))
+        if ok:
+            return True
+
+        log.error("refusing to rewrite %s: the result would have no "
+                  "occurrence at %s (rule %r, start %s)", occurrence.uid,
+                  moment.isoformat(), series.rrule, series.start.isoformat())
+        self.emit("sync-finished", False,
+                  "Kairos could not work out that change to a repeating "
+                  "event safely, so nothing was changed.")
+        self.emit("events-changed")
+        return False
 
     def restore_event(self, event: Event) -> None:
         """Put back an event, or a series, exactly as it was before a delete.

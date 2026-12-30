@@ -7,7 +7,7 @@ well-meaning edit.
 """
 
 import unittest
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from kairos import ical
 from kairos.models import Alarm, Event, local_timezone, start_of_day
@@ -207,6 +207,29 @@ class RepeatDescriptions(unittest.TestCase):
     def test_derived_descriptions(self):
         self.assertEqual(ical.describe_rrule("FREQ=DAILY;INTERVAL=3"), "Every 3 days")
         self.assertIn("5 times", ical.describe_rrule("FREQ=DAILY;COUNT=5"))
+
+    def test_an_end_is_described_as_a_day(self):
+        rule = ical.with_end("FREQ=WEEKLY", until=date(2026, 12, 31))
+        self.assertEqual(ical.describe_rrule(rule), "Every week, until 31 Dec 2026")
+        self.assertEqual(ical.describe_rrule("FREQ=DAILY;COUNT=1"), "Every day, once")
+
+    def test_weekly_days_are_named(self):
+        self.assertEqual(ical.describe_rrule("FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE"),
+                         "Every 2 weeks on Mon, Wed")
+
+    def test_the_end_a_split_leaves_names_the_last_real_day(self):
+        """A 9:00 series split on the 28th ends at 8:59 that day, so the 28th
+        itself is not a day it can fall on; the 27th is."""
+        start = datetime(2026, 9, 7, 9, tzinfo=local_timezone())
+        split = datetime(2026, 9, 28, 9, tzinfo=local_timezone())
+        text = ical.truncate_series(
+            "BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//t//EN\nBEGIN:VEVENT\n"
+            "UID:s\nDTSTAMP:20260907T090000Z\n"
+            f"DTSTART:{start.astimezone(timezone.utc):%Y%m%dT%H%M%SZ}\n"
+            "RRULE:FREQ=WEEKLY\nEND:VEVENT\nEND:VCALENDAR\n", split)
+        rule = ical.parse_calendar_text(text, "cal")[0].rrule
+        self.assertEqual(ical.rule_end(rule, start)[0].isoformat(), "2026-09-27")
+        self.assertEqual(ical.rule_end(rule)[0].isoformat(), "2026-09-28")
 
     def test_nonsense_is_described_rather_than_crashing(self):
         self.assertEqual(ical.describe_rrule("FREQ=NONSENSE"), "Custom repeat")

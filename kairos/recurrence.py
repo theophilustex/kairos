@@ -124,6 +124,30 @@ def _clip(event: Event, window_start: datetime, window_end: datetime) -> list[Oc
     return []
 
 
+def _align_override_slots(calendar) -> None:
+    """Rewrite each override's RECURRENCE-ID in its series' own form.
+
+    ``recurring-ical-events`` does not match a UTC RECURRENCE-ID to a series
+    kept in a named zone when the UTC date differs from the local one, so an
+    evening occurrence changed "just this once" was drawn twice: moved, and
+    in its old slot. Earlier versions of Kairos wrote exactly that, and so do
+    some other clients; aligning them here shows those documents correctly
+    without rewriting anything on the server.
+    """
+    master = ical._master_of(calendar)
+    if master is None:
+        return
+    for component in calendar.walk("VEVENT"):
+        value = component.get("RECURRENCE-ID")
+        if value is None or not isinstance(value.dt, datetime):
+            continue
+        aligned = ical._slot_like_start(master, value.dt)
+        if aligned != value.dt or type(aligned) is not type(value.dt) \
+                or getattr(aligned, "tzinfo", None) != value.dt.tzinfo:
+            component.pop("RECURRENCE-ID")
+            component.add("RECURRENCE-ID", aligned)
+
+
 def _expand_recurring(event: Event, window_start: datetime, window_end: datetime) -> list[Occurrence]:
     """Ask ``recurring-ical-events`` for every instance inside the window."""
     text = event.raw_ics or ical.to_ical_text(event)
@@ -133,6 +157,7 @@ def _expand_recurring(event: Event, window_start: datetime, window_end: datetime
         log.warning("cannot expand %s: unparseable iCalendar (%s)", event.uid, exc)
         return _clip(event, window_start, window_end)
 
+    _align_override_slots(calendar)
     try:
         instances = recurring_ical_events.of(calendar).between(window_start, window_end)
     except Exception as exc:

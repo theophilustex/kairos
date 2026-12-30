@@ -63,7 +63,8 @@ class EventPopover(Gtk.Popover):
 
         if occurrence.event.rrule:
             box.append(self._meta_row("media-playlist-repeat-symbolic",
-                                      describe_rrule(occurrence.event.rrule)))
+                                      describe_rrule(occurrence.event.rrule,
+                                                     occurrence.event.start)))
 
         if occurrence.event.alarms:
             reminders = ", ".join(alarm.label() for alarm in occurrence.event.alarms)

@@ -641,8 +641,12 @@ class CalendarWindow(Adw.ApplicationWindow):
         out you were editing the whole series.
         """
         def open_editor(*, scope: str) -> None:
-            editor = EventEditor(self.sync.writable_calendars(),
-                                 event=occurrence.event)
+            # Opened on the occurrence that was clicked, not the series'
+            # first date: what the editor hands back is read as that
+            # occurrence's new times, whichever scope was chosen.
+            event = occurrence.event.copy(start=occurrence.start,
+                                          end=occurrence.end)
+            editor = EventEditor(self.sync.writable_calendars(), event=event)
             editor.connect("saved", lambda _e, event: self.sync.save_occurrence(
                 occurrence, event, scope=scope))
             editor.present(self)

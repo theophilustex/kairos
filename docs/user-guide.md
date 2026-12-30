@@ -177,8 +177,12 @@ The editor has:
 - **Starts** / **Ends** — a date button and a time button. In 12-hour mode the
   time picker offers 1–12 with AM/PM; in 24-hour mode, 0–23.
 - **Repeats** — daily, weekly, fortnightly, monthly, yearly, or every weekday.
-  A rule from a server that Kairos cannot express is preserved untouched and
-  shown as "(from the server)".
+  **Custom…** repeats every *n* days, weeks, months or years, and for weeks
+  on whichever days you pick — every 2 weeks on Monday and Thursday, say.
+  A rule from a server that Kairos cannot express (such as "the second
+  Tuesday") is preserved untouched and shown as "(from the server)".
+- **Repeat ends** — never, on a date (the last day it may fall on), or after
+  a number of times. It applies to any repeat, including one from a server.
 - **Reminders** — any number; see below.
 
 Pressing <kbd>Enter</kbd> in the title field saves.
@@ -377,17 +381,15 @@ you flick.
 
 Stated plainly, because finding out later is annoying:
 
-- **"This and all future events" is not offered.** Editing a repeating event
-  changes either one occurrence or the entire series; there is no third
-  option that splits it at a date.
 - **No tasks or notes** (VTODO, VJOURNAL). Calendars holding only tasks are
   skipped when an account is added.
 - **No invitations, attendees, RSVPs or free/busy.** Kairos reads and writes
   events; it does not do scheduling.
 - **No timezone editor.** Events are read in their own timezone and shown in
   yours, but you cannot author an event *in* another timezone.
-- **Custom repeat rules are read, not composed.** A rule outside the presets
-  is preserved but cannot be built in the interface.
+- **Monthly and yearly repeats follow the start date.** "Every month" means
+  on the same day of the month; "the last Friday" or "the second Tuesday" can
+  be read and kept but not built in the interface.
 - **No year view**, so swiping never moves a whole year.
 - **The sidebar month starts its week where your system locale says**, which
   can differ from the main grid if you have overridden *Week starts on*. GTK's
